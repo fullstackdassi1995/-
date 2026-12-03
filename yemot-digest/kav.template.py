@@ -22,6 +22,14 @@
         שמות השדות בפלט לרשימות _NAME_KEYS/_TIME_KEYS בקוד. תקן אותן
         בהתאם — זה החלק היחיד שסביר שידרוש התאמה.
 
+שלב 1.5 — `python kav.py compare --limit 3` (פעם אחת, מומלץ)
+        מתמלל 3 הודעות בשני המנועים ומציג זה מול זה ב-compare.html,
+        עם ההקלטה לידם. ככה המשתמשת מחליטה איזה מנוע מדויק יותר על
+        האודיו של הקו שלה, במקום לנחש. אחרי שהיא מחליטה — קבע את
+        ASR_PROVIDER בראש הקובץ בהתאם.
+        דורש גם faster-whisper וגם GROQ_API_KEY. אם רק אחד מהם זמין,
+        הטור השני יראה "נכשל" וזה בסדר.
+
 שלב 2 — `python kav.py fetch`
         מוריד כל הודעה, ממיר ל-mp3, מתמלל, וכותב transcripts.json.
         מתמלל רק מה שלא תומלל קודם, אז אפשר להריץ שוב בלי לשלם פעמיים.
@@ -73,7 +81,15 @@ YEMOT_PATH = "ivr2:/1"      # השלוחה שבה ההודעות. probe יגיד
 #         "groq"  = מהיר וזול, דורש מפתח, מעלה את האודיו לשרת חיצוני.
 ASR_PROVIDER = "local"
 GROQ_API_KEY = ""
-LOCAL_ASR_MODEL = "ivrit-ai/whisper-large-v3-turbo-ct2"   # מודל מאומן לעברית
+# שמות המודלים העבריים לא אומתו מול huggingface (היה חסום בסביבה שבה נכתב
+# הקוד). לכן מנסים אותם לפי הסדר, והראשון שנטען מנצח. "large-v3" בסוף הוא
+# וויספר הרגיל — תמיד קיים, פחות טוב בעברית, אבל מבטיח שכלום לא נתקע.
+LOCAL_ASR_CANDIDATES = [
+    "ivrit-ai/whisper-large-v3-turbo-ct2",
+    "ivrit-ai/whisper-large-v3-ct2",
+    "ivrit-ai/faster-whisper-v2-d4",
+    "large-v3",
+]
 
 BASE_URL = "https://www.call2all.co.il/ym/api"
 HERE = Path(__file__).resolve().parent
@@ -256,33 +272,58 @@ _MODEL_CACHE: dict = {}
 
 
 def transcribe(mp3: Path) -> str:
-    if ASR_PROVIDER == "groq":
-        if not GROQ_API_KEY:
-            sys.exit("ASR_PROVIDER='groq' אבל GROQ_API_KEY ריק.")
-        with mp3.open("rb") as fh:
-            resp = requests.post(
-                "https://api.groq.com/openai/v1/audio/transcriptions",
-                headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-                files={"file": (mp3.name, fh, "audio/mpeg")},
-                data={"model": "whisper-large-v3", "language": "he",
-                      "prompt": PROMPT_HE, "temperature": "0"},
-                timeout=300)
-        if resp.status_code >= 400:
-            sys.exit(f"תמלול נכשל ({resp.status_code}): {resp.text[:300]}")
-        return (resp.json().get("text") or "").strip()
+    return _groq(mp3) if ASR_PROVIDER == "groq" else _local(mp3)
 
+
+def _groq(mp3: Path) -> str:
+    if not GROQ_API_KEY:
+        sys.exit("חסר GROQ_API_KEY בראש הקובץ.")
+    with mp3.open("rb") as fh:
+        resp = requests.post(
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+            files={"file": (mp3.name, fh, "audio/mpeg")},
+            data={"model": "whisper-large-v3", "language": "he",
+                  "prompt": PROMPT_HE, "temperature": "0"},
+            timeout=300)
+    if resp.status_code >= 400:
+        sys.exit(f"תמלול ב-Groq נכשל ({resp.status_code}): {resp.text[:300]}")
+    return (resp.json().get("text") or "").strip()
+
+
+def _local(mp3: Path) -> str:
+    model = _local_model()
+    segments, _ = model.transcribe(str(mp3), language="he",
+                                   initial_prompt=PROMPT_HE, vad_filter=True)
+    return " ".join(s.text.strip() for s in segments).strip()
+
+
+def _local_model():
+    """טוען את המודל העברי הראשון שקיים, ונופל לוויספר רגיל אם אף אחד לא."""
+    if "m" in _MODEL_CACHE:
+        return _MODEL_CACHE["m"]
     try:
         from faster_whisper import WhisperModel
     except ImportError:
         sys.exit("לתמלול מקומי:  pip install faster-whisper")
-    model = _MODEL_CACHE.get("m")
-    if model is None:
-        print("    (טוען מודל תמלול — בפעם הראשונה זו הורדה גדולה)", flush=True)
-        model = WhisperModel(LOCAL_ASR_MODEL, device="auto", compute_type="int8")
+    tried = []
+    for name in LOCAL_ASR_CANDIDATES:
+        try:
+            print(f"    טוען {name} … ", end="", flush=True)
+            model = WhisperModel(name, device="auto", compute_type="int8")
+        except Exception as exc:
+            print("לא נמצא")
+            tried.append(f"{name}: {type(exc).__name__}")
+            continue
+        print("נטען")
         _MODEL_CACHE["m"] = model
-    segments, _ = model.transcribe(str(mp3), language="he",
-                                   initial_prompt=PROMPT_HE, vad_filter=True)
-    return " ".join(s.text.strip() for s in segments).strip()
+        _MODEL_CACHE["name"] = name
+        if name == "large-v3":
+            print("    שים לב: נטען וויספר הרגיל, לא מודל עברי. התמלול\n"
+                  "    יהיה פחות מדויק בעברית. אפשר לחפש ב-huggingface\n"
+                  "    מודל ivrit.ai עדכני ולהוסיף אותו ל-LOCAL_ASR_CANDIDATES.")
+        return model
+    sys.exit("לא נטען שום מודל תמלול:\n  " + "\n  ".join(tried))
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -355,6 +396,84 @@ def cmd_fetch(args) -> int:
     print("קלוד — עכשיו שלב 3: קרא את הקובץ, יישם את SUMMARY_BRIEF,\n"
           "כתוב digest.json, ואז הרץ: python kav.py render")
     return 0
+
+
+def cmd_compare(args) -> int:
+    """מתמלל את אותן הודעות בשני המנועים ומציג זה מול זה, כדי להחליט."""
+    path = args.path or YEMOT_PATH
+    files = list_audio(path)
+    if not files:
+        print(f"לא נמצאו קבצי אודיו ב-{path}. הרץ: python kav.py probe")
+        return 1
+    picked = files[-(args.limit or 3):]
+    print(f"משווה {len(picked)} הודעות: מקומי מול Groq.\n")
+
+    rows = []
+    for i, f in enumerate(picked, 1):
+        print(f"[{i}/{len(picked)}] {f['name']}")
+        mp3 = AUDIO / f"{f['name'].rsplit('.', 1)[0]}.mp3"
+        if not mp3.exists():
+            raw = DATA / "raw" / f["name"]
+            raw.parent.mkdir(parents=True, exist_ok=True)
+            raw.write_bytes(download(f["path"]))
+            to_mp3(raw, mp3)
+            raw.unlink(missing_ok=True)
+
+        print("  מקומי … ", end="", flush=True)
+        try:
+            local_text = _local(mp3)
+            print(f"{len(local_text)} תווים")
+        except SystemExit as exc:
+            local_text = f"[נכשל: {exc}]"
+            print("נכשל")
+
+        print("  Groq … ", end="", flush=True)
+        try:
+            groq_text = _groq(mp3)
+            print(f"{len(groq_text)} תווים")
+        except SystemExit as exc:
+            groq_text = f"[נכשל: {exc}]"
+            print("נכשל")
+
+        rows.append({"name": f["name"], "duration": duration(mp3),
+                     "audio": f"data/audio/{mp3.name}",
+                     "local": local_text, "groq": groq_text})
+
+    out = HERE / "compare.html"
+    out.write_text(_compare_html(rows), encoding="utf-8")
+    print(f"\nנוצר: {out}")
+    print("תקשיבי להקלטה ותראי איזה טור קרוב יותר למה שנאמר — במיוחד בשמות.")
+    if not args.no_open:
+        webbrowser.open(out.as_uri())
+    return 0
+
+
+def _compare_html(rows: list) -> str:
+    blocks = []
+    for r in rows:
+        blocks.append(
+            '<div class="cmp"><div class="meta">'
+            f'<span class="who" dir="ltr">{html.escape(r["name"])}</span>'
+            f'<span class="dur">{html.escape(r["duration"])} דק׳</span></div>'
+            f'<audio controls preload="none" src="{html.escape(r["audio"], quote=True)}"></audio>'
+            '<div class="cols">'
+            f'<div class="col"><h3>מקומי (ivrit.ai)</h3><p>{html.escape(r["local"])}</p></div>'
+            f'<div class="col"><h3>Groq (whisper-large-v3)</h3><p>{html.escape(r["groq"])}</p></div>'
+            '</div></div>')
+    extra = (".cmp{background:var(--card);border:1px solid var(--line);"
+             "border-radius:1rem;padding:1rem;margin-bottom:1.25rem}"
+             ".cols{display:grid;grid-template-columns:1fr 1fr;gap:1rem;margin-top:.75rem}"
+             "@media(max-width:40rem){.cols{grid-template-columns:1fr}}"
+             ".col h3{margin:0 0 .4rem;font-size:.78rem;color:var(--muted);"
+             "letter-spacing:.05em}"
+             ".col p{margin:0;line-height:1.7;font-size:.95rem}"
+             ".col{border-inline-start:3px solid var(--line);padding-inline-start:.7rem}")
+    return (f'<!DOCTYPE html><html lang="he" dir="rtl"><head><meta charset="utf-8">'
+            f'<meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<title>השוואת תמלול</title><style>{CSS}{extra}</style></head><body>'
+            f'<div class="wrap"><header><h1>השוואת תמלול</h1>'
+            f'<div class="sub">אותן הודעות, שני מנועים</div></header>'
+            f'{"".join(blocks)}</div></body></html>')
 
 
 def cmd_render(args) -> int:
@@ -494,6 +613,9 @@ def main() -> int:
     p = sub.add_parser("fetch", help="הורדה ותמלול")
     p.add_argument("--path"); p.add_argument("--limit", type=int)
     p.add_argument("--all", action="store_true"); p.set_defaults(func=cmd_fetch)
+    p = sub.add_parser("compare", help="השוואת שני מנועי התמלול על אותן הודעות")
+    p.add_argument("--path"); p.add_argument("--limit", type=int, default=3)
+    p.add_argument("--no-open", action="store_true"); p.set_defaults(func=cmd_compare)
     p = sub.add_parser("render", help="ציור הדף מ-digest.json")
     p.add_argument("--no-open", action="store_true"); p.set_defaults(func=cmd_render)
     args = ap.parse_args()
