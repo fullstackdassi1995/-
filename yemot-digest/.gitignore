@@ -1,0 +1,7 @@
+.env
+data/
+samples/demo.html
+samples/demo.json
+__pycache__/
+*.pyc
+.venv/
