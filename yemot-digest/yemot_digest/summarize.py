@@ -3,10 +3,19 @@ from __future__ import annotations
 
 from typing import Literal
 
+import os
+
 import anthropic
 from pydantic import BaseModel, Field
 
-MODEL = "claude-opus-5-5"
+MODEL = os.environ.get("SUMMARY_MODEL", "claude-opus-5-5").strip() or "claude-opus-5-5"
+
+# דולר למיליון טוקנים (קלט, פלט). רק לחישוב ההערכה שמוצגת אחרי כל הרצה.
+PRICES = {
+    "claude-opus-5-5": (4.0, 20.0),
+    "claude-sonnet-5-5": (2.0, 10.0),
+    "claude-haiku-5-5": (0.10, 0.50),
+}
 
 Kind = Literal["בשורה", "מזל טוב", "תורה", "בקשה", "מסחרי", "טכני", "אחר"]
 
@@ -51,11 +60,26 @@ class Digest(BaseModel):
     messages: list[MessageSummary]
 
 
+def estimate_cost(model: str, inp: int, out: int) -> str:
+    """שורה קריאה עם צריכת הטוקנים והעלות המשוערת של ההרצה."""
+    line = f"{inp:,} טוקני קלט · {out:,} פלט"
+    price = PRICES.get(model)
+    if not price:
+        return line
+    usd = inp / 1e6 * price[0] + out / 1e6 * price[1]
+    monthly = usd * 2 * 30  # פעמיים ביום
+    return (f"{line} ≈ ${usd:.3f} להרצה"
+            f" (פעמיים ביום ≈ ${monthly:.2f} לחודש)")
+
+
 def summarize(transcripts: list[dict], *, client: anthropic.Anthropic | None = None,
-              model: str = MODEL) -> Digest:
-    """transcripts: [{'index': int, 'when': str, 'caller': str, 'text': str}, ...]"""
+              model: str = MODEL) -> tuple[Digest, str]:
+    """transcripts: [{'index': int, 'when': str, 'caller': str, 'text': str}, ...]
+
+    מחזיר את הסיכום ואת שורת העלות של ההרצה.
+    """
     if not transcripts:
-        return Digest(headline=["לא נמצאו הודעות חדשות."], messages=[])
+        return Digest(headline=["לא נמצאו הודעות חדשות."], messages=[]), ""
 
     client = client or anthropic.Anthropic()
     blocks = []
@@ -79,4 +103,10 @@ def summarize(transcripts: list[dict], *, client: anthropic.Anthropic | None = N
     digest = response.parsed_output
     if digest is None:
         raise RuntimeError("לא התקבל סיכום תקין מהמודל")
-    return digest
+    usage = getattr(response, "usage", None)
+    cost_line = estimate_cost(
+        model,
+        getattr(usage, "input_tokens", 0) or 0,
+        getattr(usage, "output_tokens", 0) or 0,
+    ) if usage else ""
+    return digest, cost_line

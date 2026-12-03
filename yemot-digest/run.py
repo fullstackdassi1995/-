@@ -196,7 +196,7 @@ def _build_page(cfg, state: State, *, open_browser: bool) -> int:
     } for i, r in enumerate(records, 1)]
 
     print("מסכמת …", flush=True)
-    digest = summarize(transcripts)
+    digest, cost_line = summarize(transcripts)
     by_index = {m.index: m for m in digest.messages}
 
     messages = []
@@ -218,6 +218,8 @@ def _build_page(cfg, state: State, *, open_browser: bool) -> int:
     out = render_mod.write(cfg.data_dir / "digest.html",
                            digest.headline, messages)
     print(f"\nהדף מוכן: {out}")
+    if cost_line:
+        print(f"עלות הסיכום: {cost_line}")
     for line in digest.headline:
         print(f"  • {line}")
     if open_browser:
