@@ -120,6 +120,62 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     return _build_page(cfg, state, open_browser=not args.no_open)
 
 
+def cmd_compare(args: argparse.Namespace) -> int:
+    """אותן הודעות בשני מנועי התמלול, זה מול זה — כדי להחליט לפי עובדות."""
+    cfg = load_config()
+    cfg.require_line_credentials()
+    client = YemotClient(cfg.token)
+    path = args.path or cfg.path
+    try:
+        files = client.list_audio(path)
+    except YemotError as exc:
+        print(f"שגיאה בקריאת השלוחה: {exc}", file=sys.stderr)
+        return 1
+    if not files:
+        print(f"לא נמצאו קבצי אודיו ב-{path}. נסי: python run.py probe")
+        return 1
+
+    picked = files[-args.limit:]
+    print(f"משווה {len(picked)} הודעות: מקומי מול Groq.\n")
+    rows = []
+    for i, rf in enumerate(picked, 1):
+        print(f"[{i}/{len(picked)}] {rf.name}")
+        mp3 = cfg.data_dir / "audio" / f"{rf.stem}.mp3"
+        if not mp3.exists():
+            raw = cfg.data_dir / "raw" / rf.name
+            raw.parent.mkdir(parents=True, exist_ok=True)
+            raw.write_bytes(client.download(rf.path))
+            asr.to_mp3(raw, mp3)
+            raw.unlink(missing_ok=True)
+
+        texts = {}
+        for provider in ("local", "groq"):
+            print(f"  {provider} … ", end="", flush=True)
+            try:
+                texts[provider] = asr.transcribe(
+                    mp3, provider=provider, groq_key=cfg.groq_api_key,
+                    openai_key=cfg.openai_api_key, local_model=cfg.local_asr_model)
+                print(f"{len(texts[provider])} תווים")
+            except asr.TranscriptionError as exc:
+                texts[provider] = f"[נכשל: {exc}]"
+                print("נכשל")
+        rows.append({"name": rf.name,
+                     "duration": _fmt_duration(asr.duration_seconds(mp3)),
+                     "audio": f"audio/{mp3.name}", **texts})
+
+    loaded = asr.loaded_local_model_name()
+    if loaded:
+        print(f"\nהמודל המקומי שנטען בפועל: {loaded}")
+        if loaded == "large-v3":
+            print("זה וויספר הרגיל, לא מודל עברי — התמלול המקומי יהיה חלש יותר.")
+    out = render_mod.write_compare(cfg.data_dir / "compare.html", rows)
+    print(f"נוצר: {out}")
+    print("תקשיבי להקלטה ותראי איזה טור קרוב יותר למה שנאמר, במיוחד בשמות.")
+    if not args.no_open:
+        webbrowser.open(out.resolve().as_uri())
+    return 0
+
+
 def cmd_render(args: argparse.Namespace) -> int:
     cfg = load_config()
     state = State(cfg.data_dir / "state.json")
@@ -191,6 +247,12 @@ def main() -> int:
     p.add_argument("--all", action="store_true", help="לתמלל גם מה שכבר תומלל")
     p.add_argument("--no-open", action="store_true", help="לא לפתוח דפדפן")
     p.set_defaults(func=cmd_fetch)
+
+    p = sub.add_parser("compare", help="השוואת שני מנועי התמלול על אותן הודעות")
+    p.add_argument("--path")
+    p.add_argument("--limit", type=int, default=3)
+    p.add_argument("--no-open", action="store_true")
+    p.set_defaults(func=cmd_compare)
 
     p = sub.add_parser("render", help="ציור הדף מחדש מהתמלולים השמורים")
     p.add_argument("--no-open", action="store_true")

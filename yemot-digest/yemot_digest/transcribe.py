@@ -11,6 +11,16 @@ from pathlib import Path
 
 import requests
 
+# שמות המודלים העבריים לא אומתו מול huggingface (חסום בסביבה שבה נכתב הקוד).
+# מנסים לפי הסדר; "large-v3" בסוף הוא וויספר הרגיל — תמיד קיים, פחות טוב
+# בעברית, אבל מבטיח שהתמלול המקומי לא נתקע על שם שגוי.
+LOCAL_ASR_CANDIDATES = [
+    "ivrit-ai/whisper-large-v3-turbo-ct2",
+    "ivrit-ai/whisper-large-v3-ct2",
+    "ivrit-ai/faster-whisper-v2-d4",
+    "large-v3",
+]
+
 GROQ_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 OPENAI_URL = "https://api.openai.com/v1/audio/transcriptions"
 
@@ -95,18 +105,39 @@ def _via_openai_compatible(audio: Path, url: str, key: str,
 _LOCAL_CACHE: dict[str, object] = {}
 
 
-def _via_faster_whisper(audio: Path, model_name: str) -> str:
+def loaded_local_model_name() -> str:
+    """שם המודל שנטען בפועל, אחרי ש-_load_local רץ."""
+    return str(_LOCAL_CACHE.get("__name__", ""))
+
+
+def _load_local(preferred: str):
+    """טוען את המודל הראשון שקיים, ונופל לוויספר רגיל אם אף אחד לא נמצא."""
+    if "__model__" in _LOCAL_CACHE:
+        return _LOCAL_CACHE["__model__"]
     try:
         from faster_whisper import WhisperModel  # type: ignore
     except ImportError as exc:
         raise TranscriptionError(
-            "למצב local צריך:  pip install faster-whisper"
-        ) from exc
-    model = _LOCAL_CACHE.get(model_name)
-    if model is None:
-        model = WhisperModel(model_name, device="auto", compute_type="int8")
-        _LOCAL_CACHE[model_name] = model
-    segments, _info = model.transcribe(  # type: ignore[attr-defined]
+            "למצב local צריך:  pip install faster-whisper") from exc
+
+    candidates = [preferred] if preferred else []
+    candidates += [c for c in LOCAL_ASR_CANDIDATES if c != preferred]
+    tried = []
+    for name in candidates:
+        try:
+            model = WhisperModel(name, device="auto", compute_type="int8")
+        except Exception as exc:  # שם לא קיים / הורדה נכשלה
+            tried.append(f"{name}: {type(exc).__name__}")
+            continue
+        _LOCAL_CACHE["__model__"] = model
+        _LOCAL_CACHE["__name__"] = name
+        return model
+    raise TranscriptionError("לא נטען שום מודל תמלול מקומי:\n  " + "\n  ".join(tried))
+
+
+def _via_faster_whisper(audio: Path, model_name: str) -> str:
+    model = _load_local(model_name)
+    segments, _info = model.transcribe(  # type: ignore[union-attr]
         str(audio), language="he", initial_prompt=PROMPT_HE, vad_filter=True,
     )
     return " ".join(seg.text.strip() for seg in segments).strip()

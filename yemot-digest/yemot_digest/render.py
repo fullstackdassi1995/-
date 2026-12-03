@@ -121,3 +121,45 @@ def write(path: Path, headline: list[str], messages: list[dict], **kw) -> Path:
         json.dumps({"headline": headline, "messages": messages},
                    ensure_ascii=False, indent=2), encoding="utf-8")
     return path
+
+
+_COMPARE_CSS = (
+    ".cmp{background:var(--card);border:1px solid var(--line);border-radius:1rem;"
+    "padding:1rem;margin-bottom:1.25rem}"
+    ".cols{display:grid;grid-template-columns:1fr 1fr;gap:1rem;margin-top:.75rem}"
+    "@media(max-width:40rem){.cols{grid-template-columns:1fr}}"
+    ".col{border-inline-start:3px solid var(--line);padding-inline-start:.7rem}"
+    ".col h3{margin:0 0 .4rem;font-size:.78rem;color:var(--muted);letter-spacing:.05em}"
+    ".col p{margin:0;line-height:1.7;font-size:.95rem}"
+)
+
+
+def render_compare(rows: list[dict]) -> str:
+    """דף השוואה בין שני מנועי תמלול, עם ההקלטה לצידם."""
+    blocks = []
+    for r in rows:
+        blocks.append(
+            '<div class="cmp"><div class="meta">'
+            f'<span class="who" dir="ltr">{html.escape(r.get("name", ""))}</span>'
+            f'<span class="dur">{html.escape(r.get("duration", ""))} דק׳</span></div>'
+            + (f'<audio controls preload="none" '
+               f'src="{html.escape(r["audio"], quote=True)}"></audio>'
+               if r.get("audio") else "")
+            + '<div class="cols">'
+            f'<div class="col"><h3>מקומי (ivrit.ai)</h3>'
+            f'<p>{html.escape(r.get("local", ""))}</p></div>'
+            f'<div class="col"><h3>Groq (whisper-large-v3)</h3>'
+            f'<p>{html.escape(r.get("groq", ""))}</p></div>'
+            '</div></div>')
+    return (f'<!DOCTYPE html><html lang="he" dir="rtl"><head><meta charset="utf-8">'
+            f'<meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<title>השוואת תמלול</title><style>{_CSS}{_COMPARE_CSS}</style></head>'
+            f'<body><div class="wrap"><header><h1>השוואת תמלול</h1>'
+            f'<div class="sub">אותן הודעות, שני מנועים</div></header>'
+            f'{"".join(blocks)}</div></body></html>')
+
+
+def write_compare(path: Path, rows: list[dict]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(render_compare(rows), encoding="utf-8")
+    return path
