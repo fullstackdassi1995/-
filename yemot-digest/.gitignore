@@ -5,3 +5,7 @@ samples/demo.json
 __pycache__/
 *.pyc
 .venv/
+kav.py
+transcripts.json
+digest.json
+digest.html
